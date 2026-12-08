@@ -2,7 +2,7 @@ import { openBridge } from './bridge/direction.js';
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowDownToLine, ArrowUpRight, ChartCandlestick, Check, ChevronRight, HandCoins, History, RefreshCw, ArrowUpFromLine } from 'lucide-react';
 import { ActivityRows, useActivity } from './Activity.jsx';
-import { Amount, AssetAvatar, Card, CardHead, Details, Empty, Notice, Skeleton, Spinner } from './ui.jsx';
+import { Amount, AssetAvatar, Card, CardHead, CopyButton, Details, Empty, Notice, Skeleton, Spinner } from './ui.jsx';
 import { amount, amountParts, usd } from './format.js';
 import { classifyLines } from './portfolio.js';
 import { heldNavValues } from './gallery/model.js';
@@ -13,8 +13,8 @@ function JourneyCard({ held, onNavigate, loaded }) {
   const done = loaded ? [hasCash || hasNav, hasCash || hasNav, hasNav] : [false, false, false];
   const next = loaded ? done.findIndex(value => !value) : -2;
   const steps = [
-    ['Bridge', 'Connect MetaMask', 'Link the Ethereum account that holds your USDC.'],
-    ['Bridge', 'Convert USDC to PFUSDC', 'Deposit on Ethereum; credited here once proven.'],
+    ['Bridge', 'Connect Phantom', 'Link the Solana wallet that holds your USDC.'],
+    ['Bridge', 'Convert USDC to PFUSDC', 'Deposit on Solana; credited here once proven.'],
     ['Gallery', 'Choose a NAVCoin', 'Read its NAV, verification and available markets.'],
   ];
   return <Card className="l1-journey">
@@ -62,8 +62,21 @@ export default function WalletHome({ client, gallery, onNavigate = () => {} }) {
   }, [client, refresh]);
   // A new wallet holds no PFT and cannot pay a network fee. Ask once for starter PFT, then watch for it.
   const [starter, setStarter] = useState('');
+  const [appointState, setAppointState] = useState('');
+  const [appointError, setAppointError] = useState('');
   const pftAccount = balances?.pft?.account || balances?.pft;
-  const emptyWallet = Boolean(balances) && client.unlocked && /^pf[0-9a-f]{40}$/.test(client.address || '') && BigInt(pftAccount?.balance ?? 0) === 0n && Number(pftAccount?.sequence ?? 0) === 0;
+  const pftBalance = BigInt(pftAccount?.balance ?? 0);
+  const keyEpoch = Number(pftAccount?.root_authority?.epoch ?? 0);
+  const validPf = /^pf(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(client.address || '');
+  const emptyWallet = Boolean(balances) && client.unlocked && validPf && pftBalance === 0n && Number(pftAccount?.sequence ?? 0) === 0;
+  const requestStarterPft = useCallback(async () => {
+    try {
+      setStarter('sending');
+      const grant = await bridgeJson('/faucet', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ address: client.address }) });
+      if (grant.stage === 'failed') { setStarter('failed'); return; }
+      void refresh();
+    } catch { setStarter('failed'); }
+  }, [client.address, refresh]);
   useEffect(() => {
     if (!emptyWallet) { if (starter === 'sending') setStarter('sent'); return undefined; }
     let active = true, timer, tries = 0;
@@ -80,6 +93,22 @@ export default function WalletHome({ client, gallery, onNavigate = () => {} }) {
     return () => { active = false; clearTimeout(timer); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [emptyWallet, client.address]);
+  // Once starter PFT lands on a fresh Option D wallet (epoch 0), automatically appoint its ML-DSA-87 everyday key.
+  const needsAppoint = Boolean(balances) && client.unlocked && /^pf[0-9a-f]{64}$/.test(client.address || '') && pftBalance >= 1000n && keyEpoch === 0;
+  useEffect(() => {
+    if (!needsAppoint) { if (appointState === 'appointing') setAppointState('appointed'); return undefined; }
+    let active = true;
+    setAppointState('appointing'); setAppointError('');
+    client.ensureEverydayAppointed?.().then(res => {
+      if (!active) return;
+      if (res?.appointed) { setAppointState('appointed'); void refresh(); }
+    }).catch(failure => {
+      if (!active) return;
+      setAppointState('failed'); setAppointError(failure?.message || 'Could not appoint everyday key');
+    });
+    return () => { active = false; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [needsAppoint, client.address]);
   if (!client.unlocked) return <p>Unlock your L1 wallet to see balances.</p>;
   const account = balances?.pft?.account || balances?.pft;
   const lines = Array.isArray(balances?.assets) ? balances.assets : balances?.assets?.lines || [];
@@ -98,6 +127,13 @@ export default function WalletHome({ client, gallery, onNavigate = () => {} }) {
           <div className="l1-eyebrow">Total value</div>
           <button type="button" className="l1-btn is-sm is-ghost" onClick={() => { void refresh(); gallery.refresh(); }} disabled={refreshing} aria-label="Refresh balances">{refreshing ? <Spinner size={14} /> : <RefreshCw size={14} aria-hidden />}Refresh</button>
         </div>
+        {client.address && <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginTop: 10, marginBottom: 14, padding: '10px 12px', borderRadius: 10, border: '1px solid var(--l1-border)', background: 'var(--l1-bg)' }}>
+          <div style={{ minWidth: 0 }}>
+            <div className="l1-eyebrow" style={{ marginBottom: 2 }}>Your Post Fiat address</div>
+            <div className="l1-mono" data-testid="l1-home-address" style={{ wordBreak: 'break-all', userSelect: 'all' }}>{client.address}</div>
+          </div>
+          <CopyButton value={client.address} label="wallet address" />
+        </div>}
         <div className="l1-total" aria-live="polite">
           {total === null ? (loading || gallery.loading ? <Skeleton width="260px" height={48} /> : <span style={{ fontSize: 28, color: 'var(--l1-muted)', fontWeight: 600 }}>Value unavailable</span>)
             : <><span className="l1-total-cur">$</span>{whole}<span className="l1-amt-frac">{fraction}</span></>}
@@ -111,9 +147,12 @@ export default function WalletHome({ client, gallery, onNavigate = () => {} }) {
           <button type="button" className="l1-btn" onClick={() => onNavigate('Send')}><ArrowUpRight size={16} aria-hidden />Send</button>
         </div>
         {error && <div style={{ marginBottom: 16 }}><Notice tone="danger" role="alert" title="Balances could not be refreshed">{error} {balances && 'Last displayed balances may be stale.'}</Notice></div>}
-        {starter === 'sending' && <div style={{ marginBottom: 16 }}><Notice tone="info" title="Sending starter PFT">New wallets get a small amount of PFT to pay network fees. It arrives in about two minutes.</Notice></div>}
+        {starter === 'sending' && <div style={{ marginBottom: 16 }}><Notice tone="info" title="Sending starter PFT">New wallets receive 5 starter PFT from the faucet to pay network fees. Usually arrives within 30 seconds.</Notice></div>}
         {starter === 'sent' && <div style={{ marginBottom: 16 }}><Notice tone="success" title="Starter PFT received">Your wallet can now pay network fees.</Notice></div>}
-        {starter === 'failed' && <div style={{ marginBottom: 16 }}><Notice tone="warning" title="Starter PFT was not sent">This wallet has no PFT for network fees yet. Refresh the page to try again.</Notice></div>}
+        {starter === 'failed' && <div style={{ marginBottom: 16 }}><Notice tone="warning" title="Starter PFT was not sent" action={<button type="button" className="l1-btn is-sm" onClick={requestStarterPft}>Request starter PFT</button>}>This wallet has no PFT for network fees yet.</Notice></div>}
+        {appointState === 'appointing' && <div style={{ marginBottom: 16 }}><Notice tone="info" title="Activating post-quantum everyday key">Signing SLH-DSA root appointment for your ML-DSA-87 everyday key…</Notice></div>}
+        {appointState === 'appointed' && <div style={{ marginBottom: 16 }}><Notice tone="success" title="Post-quantum wallet active">Your ML-DSA-87 everyday key is appointed (epoch {Math.max(1, keyEpoch)}) and ready to transact.</Notice></div>}
+        {appointState === 'failed' && <div style={{ marginBottom: 16 }}><Notice tone="warning" title="Everyday key activation pending" action={<button type="button" className="l1-btn is-sm" onClick={() => { setAppointState('appointing'); setAppointError(''); client.ensureEverydayAppointed?.().then(() => { setAppointState('appointed'); void refresh(); }).catch(e => { setAppointState('failed'); setAppointError(e?.message || ''); }); }}>Retry activation</button>}>{appointError || 'Click retry to finish activating your everyday key.'}</Notice></div>}
         <div className="l1-assets" aria-label="Balances">
           <AssetRow code="PFT" name="Post Fiat" sub="pays network fees" atoms={account?.balance} loading={loading} />
           <AssetRow code="PFUSDC" name="USDC on Post Fiat" sub="1:1" atoms={held.pfusdc} loading={loading} value={coins ? (pfusdcValue ?? 0n) : undefined} />
