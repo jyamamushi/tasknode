@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { ExternalLink } from "lucide-react";
 import { bridgeJson } from "./bridge-relay.js";
 import { amountAtoms } from "./controller.js";
+import { ETH_MAINNET_CHAIN_ID } from "./evm.js";
+import { bridgeExplorerUrl } from "./explorer.js";
 import { lineBalance } from "../market/model.js";
 import { Amount, Badge, Card, CardHead, KV, Mono, Notice, Spinner } from "../ui.jsx";
 import { plainError } from "../format.js";
@@ -10,6 +12,17 @@ import { plainError } from "../format.js";
 const STAGES = { queued: "Waiting to start", reading: "Reading your burn from the network", catching_up: "Bringing the Ethereum checker up to date", proving: "Building the withdrawal proof", paying: "Sending USDC on Ethereum", paid: "USDC paid", failed: "Stopped" };
 const key = (client) => `l1-withdrawal:${client.accountId}:${client.address}`;
 const stored = (client) => { try { const value = localStorage.getItem(key(client)); return /^[0-9a-f]{96}$/.test(value || "") ? value : ""; } catch { return ""; } };
+
+export function WithdrawalTransactions({ burn, job }) {
+  // This withdrawal route pays out on Ethereum mainnet. The burn is on the source chain.
+  const payoutUrl = bridgeExplorerUrl(ETH_MAINNET_CHAIN_ID, job?.ethereum_tx);
+  return <KV className="is-tight" rows={[
+    ["Burn on Post Fiat", <Mono value={burn} />],
+    job?.amount_atoms && ["Amount", <Amount atoms={job.amount_atoms} unit="USDC" />],
+    job?.recipient && ["Recipient", <Mono value={job.recipient} />],
+    payoutUrl && ["Ethereum payout", <a href={payoutUrl} target="_blank" rel="noreferrer">View on Etherscan<ExternalLink size={12} aria-hidden /></a>],
+  ]} />;
+}
 
 export default function Withdraw({ client }) {
   const [ready, setReady] = useState(null), [held, setHeld] = useState(null);
@@ -101,12 +114,7 @@ export default function Withdraw({ client }) {
           {job?.stage === "paid" ? <Notice tone="success" title="USDC paid on Ethereum">{job.amount_atoms ? <><Amount atoms={job.amount_atoms} unit="USDC" /> was sent to </> : "USDC was sent to "}<Mono value={job.recipient || ""} />.</Notice>
             : job?.stage === "failed" ? <Notice tone="danger" title="Withdrawal stopped">{job.error || job.detail || "The payout job failed."} Your burn is recorded on the network and the payout can be retried.</Notice>
             : <p className="l1-status-line" role="status"><Spinner size={14} />{STAGES[job?.stage] || "Starting withdrawal"}{job?.detail && job.stage === "catching_up" ? `: ${job.detail}` : "…"}</p>}
-          <KV className="is-tight" rows={[
-            ["Burn on Post Fiat", <Mono value={burn} />],
-            job?.amount_atoms && ["Amount", <Amount atoms={job.amount_atoms} unit="USDC" />],
-            job?.recipient && ["Recipient", <Mono value={job.recipient} />],
-            job?.ethereum_tx && ["Ethereum payout", <a href={`https://etherscan.io/tx/${job.ethereum_tx}`} target="_blank" rel="noreferrer">View on Etherscan<ExternalLink size={12} aria-hidden /></a>],
-          ].filter(Boolean)} />
+          <WithdrawalTransactions burn={burn} job={job} />
           <div className="l1-two">
             {job?.stage === "failed" && <button type="button" className="l1-btn is-primary" disabled={busy} onClick={() => { setError(""); void bridgeJson("/withdrawals", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ burn_tx_id: burn }) }).then(setJob).catch((failure) => setError(plainError(failure.message))); }}>Retry payout</button>}
             {(job?.stage === "paid" || job?.stage === "failed") && <button type="button" className="l1-btn" onClick={another}>Start another withdrawal</button>}

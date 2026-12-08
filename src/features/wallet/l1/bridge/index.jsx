@@ -3,6 +3,7 @@ import { ArrowRight, Check, ChartCandlestick, CircleAlert, Clock, ExternalLink, 
 import { useL1Wallet } from "../client.jsx";
 import { BridgeController, amountAtoms } from "./controller.js";
 import { atomsToUsdc } from "./evm.js";
+import { bridgeExplorerUrl } from "./explorer.js";
 import { stageRows, timestamp } from "./stages.js";
 import { Amount, AssetAvatar, Badge, Card, CardHead, Details, IdChip, KV, Mono, Notice, Spinner } from "../ui.jsx";
 import { duration } from "../format.js";
@@ -44,8 +45,9 @@ function phaseState(rows, phase, credited) {
   return "pending";
 }
 
-function Track({ view, controller, client, onNavigate, symbol }) {
+export function Track({ view, controller, client, onNavigate, symbol }) {
   const job = view.job, pending = view.pending, result = view.result;
+  const receiptUrl = bridgeExplorerUrl(pending?.route?.report?.chain_id, result?.receipt);
   const rows = stageRows(job);
   const credited = Boolean(result && !result.balancePending);
   const inFlight = Boolean(pending) && !credited && job?.status !== "failed";
@@ -96,7 +98,7 @@ function Track({ view, controller, client, onNavigate, symbol }) {
         <strong>{pending?.amountAtoms ? <>+<Amount atoms={pending.amountAtoms} unit="PFUSDC" /></> : "PFUSDC credited"}</strong>
         <span className="l1-muted">Bridged PFUSDC balance now <Amount atoms={result.atoms} unit="PFUSDC" testId="bridge-credited-balance" /></span>
       </>}
-      <div className="l1-row" style={{ marginTop: 6 }}><span className="l1-muted l1-small">Post Fiat receipt</span><IdChip value={result.receipt} label="receipt id" /></div>
+      <div className="l1-row" style={{ marginTop: 6 }}><span className="l1-muted l1-small">Post Fiat receipt</span><IdChip value={result.receipt} label="receipt id" href={receiptUrl} /></div>
       {!result.balancePending && <div className="l1-row" style={{ marginTop: 8 }}>
         {onNavigate && <button type="button" className="l1-btn is-primary" onClick={() => onNavigate("Market")}><ChartCandlestick size={16} aria-hidden />Buy {symbol} with PFUSDC</button>}
         <button type="button" className="l1-btn" disabled={view.busy} onClick={() => controller.run(() => controller.newDeposit())}>Start another deposit</button>
