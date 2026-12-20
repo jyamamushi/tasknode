@@ -1,6 +1,10 @@
 // Wallet HTTP contract and the single adapter for the Solana relay service.
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { configuredL1ChainId } from '../../shared/l1-domain.js';
+import { checkIntent, checkDepositShape } from '../../src/features/wallet/l1/bridge/solana-shape.js';
+import { walletEndpoint } from './solana-proxy.js';
+import { matchesSolanaRoute, SOLANA_TESTNET } from '../../shared/solana-testnet.js';
 import bs58 from 'bs58';
 import { knownRefusal, RELOAD_DEPOSIT } from '../../src/features/wallet/l1/bridge/solana-refusal.js';
 import { walletBuildId } from '../wallet-build.js';
@@ -55,7 +59,7 @@ function validBody(path, body) {
   if (path === '/solana/send') return keys === 'nonce,transaction_b64' && typeof body.nonce === 'string' && /^[0-9a-f]{64}$/.test(body.nonce) &&
     typeof body.transaction_b64 === 'string' && /^[A-Za-z0-9+/]{88,1644}={0,2}$/.test(body.transaction_b64);
   return keys === 'amount_atoms,owner,pftl_recipient' && b58(body.owner, 32) &&
-    typeof body.pftl_recipient === 'string' && /^pf(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(body.pftl_recipient) &&
+    typeof body.pftl_recipient === 'string' && /^pf[0-9a-f]{64}$/.test(body.pftl_recipient) &&
     typeof body.amount_atoms === 'string' && /^[1-9][0-9]{0,19}$/.test(body.amount_atoms) && BigInt(body.amount_atoms) < 2n ** 64n;
 }
 
@@ -101,43 +105,43 @@ function assertOpen(config, settings, { status, payload }) {
 // Broadcast a signed deposit only while deposits are open: a durable-nonce transaction signed
 // earlier stays valid for minutes and must not land after the relay has closed deposits. The
 // background re-send loop asks again as it goes and stops once they close.
-async function sendWhenOpen(env, body) {
-  const { config } = await relayConfig(env);
+async function sendWhenOpen(env, body, call, config) {
   const settings = vaultSettings(env);
-  const readiness = () => upstream(env.L1_SOLANA_RELAY_URL || 'http://127.0.0.1:8187', '/api/bridge/readiness?route=' + ROUTE);
+  const readiness = () => call('/api/bridge/readiness?route=' + ROUTE);
   assertOpen(config, settings, await readiness());
   const open = async () => { try { assertOpen(config, settings, await readiness()); return true; } catch { return false; } };
   return { status: 200, payload: await sendDeposit(settings, body, { open }) };
 }
 
-// The vault program and mint the browser checks, pinned by the Task Node server's own settings.
-// The relay host builds the transaction, so its readiness and intent must name exactly these.
-function pinned(env) {
-  if (!env.L1_SOLANA_VAULT_PROGRAM_ID) throw new DepositError(503, 'The Solana vault is awaiting configuration.');
-  return { program: env.L1_SOLANA_VAULT_PROGRAM_ID, mint: env.L1_SOLANA_USDC_MINT || USDC };
-}
-
-async function localRoute(env, suffix, body, holder) {
+async function localRoute(env, suffix, body, holder, proxyToken, proxyOrigin) {
   const base = env.L1_SOLANA_RELAY_URL || 'http://127.0.0.1:8187';
   const { config, path } = await relayConfig(env);
-  const token = body ? (await readFile(path(config.http_token_file), 'utf8')).trim() : '';
-  if (body && !token) throw Error();
+  const proxy = env.L1_SOLANA_WALLET_PROXY === 'true' ? walletEndpoint(env, proxyToken, proxyOrigin) : null;
+  let localToken;
+  if (!proxy && body && suffix !== '/solana/send') {
+    localToken = (await readFile(path(config.http_token_file), 'utf8')).trim();
+    if (!localToken) throw Error();
+  }
+  const call = (path, data) => proxy
+    ? upstream(proxy.base, path, data, proxy.token, proxy.origin)
+    : upstream(base, path, data, localToken);
+  if (suffix === '/solana/send') return sendWhenOpen(env, body, call, config);
   if (suffix === '/solana/jobs') {
     const request = { route_id: ROUTE, deposit_tx_hash: body.signature, idempotency_key: body.signature };
-    const { status, payload } = await upstream(base, '/api/bridge/jobs', request, token);
+    const { status, payload } = await call('/api/bridge/jobs', request);
     if (status !== 202 || payload.request?.deposit_tx_hash !== body.signature || payload.request?.route_id !== ROUTE ||
         payload.ledger !== 'node' || !/^0x[0-9a-f]{64}$/.test(payload.job_id)) throw new DepositError(502, 'The proof relay could not register this deposit.');
     return { status, payload: { ok: true, job_id: payload.job_id } };
   }
   if (JOB.test(suffix)) {
-    const result = await upstream(base, '/api/bridge' + suffix.slice('/solana'.length));
+    const result = await call('/api/bridge' + suffix.slice('/solana'.length));
     if (result.status === 200) result.payload = jobView(result.payload);
     return result;
   }
   const settings = vaultSettings(env);
   const [health, session] = await Promise.all([
-    upstream(base, '/api/bridge/readiness?route=' + ROUTE),
-    body && upstream(base, '/api/bridge/jobs?recipient=' + body.pftl_recipient + '&limit=1', undefined, token),
+    call('/api/bridge/readiness?route=' + ROUTE),
+    body && call('/api/bridge/jobs?recipient=' + body.pftl_recipient + '&limit=1&route=' + ROUTE),
   ]);
   if (body && (session.status !== 200 || session.payload.ok !== true)) throw new DepositError(503, 'The proof relay cannot register deposits.');
   assertOpen(config, settings, health);
@@ -183,22 +187,42 @@ export async function handleSolana({ req, res, json, readJson, fail, suffix, env
     const pageRequest = session?.accountId !== 'relay-service' && ['/solana/readiness', '/solana/intent'].includes(suffix);
     const build = pageRequest && walletBuildId(env);
     if (pageRequest && req.headers?.['x-tasknode-build'] !== build) return reject(409, 'wallet_reload_required', RELOAD_DEPOSIT);
+    const chain = configuredL1ChainId(env);
+    if (['/solana/readiness', '/solana/intent', '/solana/send', '/solana/recovery'].includes(suffix) &&
+        !matchesSolanaRoute(chain, env.L1_SOLANA_VAULT_PROGRAM_ID, env.L1_SOLANA_USDC_MINT || USDC, env.L1_SOLANA_ROUTE_BINDING)) {
+      throw new DepositError(503, 'The Solana vault does not match the configured vault for this network.');
+    }
+    if (suffix === '/solana/recovery' && body.vault_program_id !== SOLANA_TESTNET.program) {
+      throw new DepositError(400, 'Invalid recovery vault.');
+    }
     let result;
     if (withdrawViaRelay) {
-      const pin = ['/solana/readiness', '/solana/intent'].includes(suffix) && pinned(env);
+      if (suffix === '/solana/send') {
+        try {
+          const bytes = Buffer.from(body.transaction_b64, 'base64');
+          if (bytes.toString('base64') !== body.transaction_b64 || bytes.subarray(1, 65).every(byte => byte === 0)) throw Error();
+          await checkDepositShape(bytes, { ...SOLANA_TESTNET, nonce: body.nonce }, { signed: true });
+        } catch {
+          throw new DepositError(400, 'Invalid signed deposit.', 'solana_deposit_shape_mismatch');
+        }
+      }
       result = await upstream(bridgeProxyUrl, '/api/l1/bridge' + suffix, body, proxyToken, proxyOrigin, holder);
-      if (pin && result.status === 200 && (result.payload.vault_program_id !== pin.program ||
-          (suffix === '/solana/readiness' && result.payload.mint !== pin.mint))) {
-        throw new DepositError(503, 'The Solana proof relay does not match the configured vault and verifier.');
+      if (['/solana/readiness', '/solana/intent'].includes(suffix) && result.status < 300) {
+        const reply = result.payload;
+        try {
+          if (result.status !== 200 || reply.ok !== true) throw Error();
+          if (suffix === '/solana/intent') await checkIntent(reply, body);
+          else if (!matchesSolanaRoute(chain, reply.vault_program_id, reply.mint, reply.route_binding)) throw Error();
+        } catch {
+          throw new DepositError(503, 'The Solana proof relay does not match the configured vault and verifier.');
+        }
       }
     } else if (suffix === '/solana/release') {
       result = { status: 200, payload: releaseDeposit(holder, body.nonce) };
-    } else if (suffix === '/solana/send') {
-      result = await sendWhenOpen(env, body);
     } else if (suffix === '/solana/recovery') {
       result = { status: 200, payload: await recoverDeposit(vaultSettings(env), body) };
     } else {
-      result = await localRoute(env, suffix, body, holder);
+      result = await localRoute(env, suffix, body, holder, proxyToken, proxyOrigin);
     }
     if (pageRequest && result.status === 200) result.payload.build_id = build;
     const failure = result.status >= 400 ? 'upstream_failure' : result.payload.status === 'failed' ? 'proof_failed' : undefined;
