@@ -1,6 +1,7 @@
+import { bridgeWallet, watchWallet } from './bridge/wallet-refresh.js';
 import { loadRegistry } from './gallery/model.js';
-import { labelActivity } from './activity-model.js';
-import { useCallback, useEffect, useState } from 'react';
+import { activityPage } from './activity-model.js';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDownLeft, ArrowUpRight, ArrowLeftRight, CircleX, History, RefreshCw } from 'lucide-react';
 import { rpcResult } from './lib/rpc-client.js';
 import { Amount, Badge, Card, CopyButton, Empty, Mono, Notice, Skeleton, Spinner } from './ui.jsx';
@@ -25,32 +26,38 @@ export function titleFor(row, incoming) {
 
 export function useActivity(client, limit = 100) {
   const [rows, setRows] = useState(null), [error, setError] = useState(''), [loading, setLoading] = useState(false), [coverage, setCoverage] = useState('');
+  const [limited, setLimited] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const reload = useCallback(() => setRevision(value => value + 1), []);
+  const address = client.address;
+  const unlocked = client.unlocked;
   const load = useCallback(async active => {
     setLoading(true);
     try {
       let result;
-      try { result = rpcResult(await client.call('account_tx', { address: client.address, limit })); }
+      try { result = rpcResult(await client.call('account_tx', { address, limit })); }
       catch (failure) {
         if (!/duplicate tx_id/.test(failure.message)) throw failure;
-        const response = await fetch(`/api/l1/history?address=${encodeURIComponent(client.address)}&limit=${limit}`, { cache: 'no-store' });
+        const response = await fetch(`/api/l1/history?address=${encodeURIComponent(address)}&limit=${limit}`, { cache: 'no-store' });
         result = await response.json();
         if (!response.ok) throw Error(result.error || 'History recovery unavailable');
       }
       const config = await loadRegistry().catch(() => null);
       if (active()) {
-        setRows(labelActivity(Array.isArray(result) ? result : result?.rows || result?.transactions || [], config)); setError('');
-        setCoverage(result?.source === 'committed_archive' ? `Recent history from blocks ${result.from_height}–${result.to_height}. ${result.coverage}` : '');
+        const page = activityPage(result, config);
+        setRows(page.rows); setError('');
+        setCoverage(page.coverage); setLimited(Boolean(page.limited));
       }
     } catch (failure) { if (active()) setError(failure.message); }
     finally { if (active()) setLoading(false); }
-  }, [client, limit]);
+  }, [address, client, limit]);
   useEffect(() => {
-    if (!client.unlocked) return undefined;
+    if (!unlocked) return undefined;
     let active = true;
     void load(() => active);
     return () => { active = false; };
-  }, [client, load]);
-  return { rows, error, loading, coverage, reload: () => load(() => true) };
+  }, [load, revision, unlocked]);
+  return { rows, error, loading, coverage, limited, reload };
 }
 
 export function ActivityRows({ rows, address }) {
@@ -62,7 +69,7 @@ export function ActivityRows({ rows, address }) {
     const isTransfer = ['transfer', 'transparent_transfer', 'payment', 'payment_v2'].includes(kind);
     const withdrawal = kind === 'vault_bridge_burn_to_redeem';
     const Icon = rejected ? CircleX : isTransfer || incoming ? (incoming ? ArrowDownLeft : ArrowUpRight) : withdrawal ? ArrowUpRight : ArrowLeftRight;
-    const counterparty = incoming ? from : to;
+    const counterparty = row.solanaBridge ? null : incoming ? from : to;
     return <article key={`${row.tx_id || index}:${row.block_height || ''}:${row.transaction_index ?? index}:${row.tx_role || ''}:${row.fill_index ?? ''}`} className="l1-tx">
       <span className={`l1-tx-icon ${rejected ? 'is-rejected' : incoming ? 'is-in' : ''}`}><Icon size={17} aria-hidden /></span>
       <div className="l1-tx-main">
@@ -82,7 +89,20 @@ export function ActivityRows({ rows, address }) {
 }
 
 export default function Activity({ client }) {
-  const { rows, error, loading, coverage, reload } = useActivity(client);
+  const { rows, error, loading, coverage, limited, reload } = useActivity(client);
+  const loadingRef = useRef(loading);
+  useEffect(() => { loadingRef.current = loading; }, [loading]);
+  const unlocked = client.unlocked;
+  // The bridge tracker unmounts when navigating here. Keep following credits
+  // even if the user left it before the receipt arrived.
+  useEffect(() => {
+    if (!unlocked || !bridgeWallet(client)) return undefined;
+    const stop = watchWallet(client, reload);
+    const poll = () => { if (!document.hidden && !loadingRef.current) reload(); };
+    const timer = setInterval(poll, 12000);
+    document.addEventListener('visibilitychange', poll);
+    return () => { stop?.(); clearInterval(timer); document.removeEventListener('visibilitychange', poll); };
+  }, [client, unlocked, reload]);
   if (!client.unlocked) return <p>Unlock your L1 wallet to see activity.</p>;
   return <div className="l1-view l1-stack">
     <div className="l1-toolbar">
@@ -93,7 +113,7 @@ export default function Activity({ client }) {
     {coverage && <p className="l1-small l1-muted">{coverage}</p>}
     <Card>
       {rows === null && !error && <div style={{ display: 'grid', gap: 18 }}>{[0, 1, 2].map(i => <div key={i} className="l1-row" style={{ gap: 14 }}><Skeleton width="38px" height={38} /><div style={{ flex: 1, display: 'grid', gap: 6 }}><Skeleton width="40%" /><Skeleton width="65%" height={11} /></div></div>)}</div>}
-      {rows?.length === 0 && <Empty icon={History} title="No transactions yet">Payments, market orders and cash-ins from this wallet will appear here with their receipts.</Empty>}
+      {rows?.length === 0 && !limited && <Empty icon={History} title="No transactions yet">Payments, market orders and cash-ins from this wallet will appear here with their receipts.</Empty>}
       {rows === null && error && <Empty icon={History} title="Nothing to show">The chain did not return this wallet&rsquo;s history. Try again shortly.</Empty>}
       {rows?.length > 0 && <ActivityRows rows={rows} address={client.address} />}
     </Card>

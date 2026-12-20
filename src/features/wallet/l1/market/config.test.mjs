@@ -5,7 +5,7 @@ import { discoverRegistry } from '../../../../../server/l1/navcoin-registry.js';
 import { readCoin, heldNavValues, sortByTvl } from '../gallery/model.js';
 import { versusNav } from './pricing.js';
 import { buildOffer } from './model.js';
-import { labelActivity } from '../activity-model.js';
+import { activityPage, labelActivity } from '../activity-model.js';
 import { classifyLines } from '../portfolio.js';
 const id = x => x.repeat(96), address = 'pf' + '1'.repeat(40);
 function fixture() {
@@ -83,4 +83,32 @@ test('a newly finalized reading disables primary actions until route pricing cat
 test('a view-only coin without a quote market has no price comparison',()=>{
  assert.equal(versusNav(undefined,1000000n),null);
  assert.equal(versusNav(null,1000000n),null);
+});
+
+test('activity puts the latest credits and burns first even without a NAV registry', async () => {
+  const { SOLANA_TESTNET } = await import('../../../../../shared/solana-testnet.js');
+  const genesis_hash = SOLANA_TESTNET.genesis;
+  const rows = [
+    ...[1, 2, 3, 4].map(block_height => ({ block_height, transaction_kind: 'transfer' })),
+    { block_height: 5, transaction_index: 0, transaction_kind: 'vault_bridge_burn_to_redeem', tx_role: 'solana_withdrawal', amount: 500000 },
+    { block_height: 5, transaction_index: 1, transaction_kind: 'solana_deposit', tx_role: 'bridge_credit', amount: 1300000 },
+  ];
+  const page = activityPage({ rows, genesis_hash, index_used: true }, null);
+  assert.deepEqual(page.rows.slice(0, 2).map(row => [row.amount, row.unit]), [[1300000, 'PFUSDC'], [500000, 'PFUSDC']]);
+  assert.equal(page.rows[1].withdraw_chain, 'Solana');
+  assert.equal(page.coverage, '');
+  assert.match(activityPage({ genesis_hash, rows: [], index_used: false }, null).coverage, /limited/);
+  assert.deepEqual(activityPage({ rows, genesis_hash: id('e') }, null).rows, rows);
+  assert.equal(rows[0].block_height, 1);
+});
+
+test('older chain and archive pages retain ordering, counterparties, units and coverage', () => {
+  const rows = [
+    { block_height: 1, transaction_kind: 'vault_bridge_burn_to_redeem', tx_role: 'solana_withdrawal', to: address, unit: 'USD' },
+    { block_height: 2, transaction_kind: 'issued_payment', tx_role: 'bridge_credit', from: address },
+  ];
+  assert.deepEqual(activityPage(rows, null), { rows, coverage: '' });
+  assert.deepEqual(activityPage({ genesis_hash: id('e'), rows, index_used: false }, null), { rows, coverage: '' });
+  assert.deepEqual(activityPage({ rows, source: 'committed_archive', from_height: 1, to_height: 2, coverage: 'Partial.' }, null),
+    { rows, coverage: 'Recent history from blocks 1–2. Partial.' });
 });
